@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Canasta Bracket Generator</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <!DOCTYPE html>
+    <html lang="en">
+
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Canasta Bracket Generator</title>
+        <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&display=swap" rel="stylesheet">
+    </head>
+
+<body>
+    <div class="app-layout">
+        <div class="main-content">
+            <div class="container">
+                <header>
+                    <h1>Canasta Bracket Generator and Scoreboard</h1>
+                </header>
+
+                <main>
+                    <div class="input-section">
+                        <label for="participants">Participants</label>
+                        <textarea id="participants"
+                            placeholder="Enter participant names (each on a new line) or count of participants..."></textarea>
+                        <button id="generate-btn">Generate Bracket</button>
+                        <div id="progress-container" style="display: none; margin-top: 1rem; color: var(--text-muted);">
+                            <span id="progress-text">Simulating Bracket 0 of 100,000</span>
+                        </div>
+                    </div>
+
+                    <div class="output-section" id="output-section" style="display: none;">
+                        <div id="results-header">
+                            <h2>Generated Bracket</h2>
+                        </div>
+
+                        <div id="results-container">
+                            <div id="tabs-container" class="tabs"></div>
+                            <div id="round-content" class="round-content"></div>
+                        </div>
+
+                        <div id="stats-table-container" style="margin-top: 2rem;">
+                            <h3>Player Statistics</h3>
+                            <div class="table-responsive">
+                                <table id="stats-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Player</th>
+                                            <th>Games</th>
+                                            <th>Byes</th>
+                                            <th>Met %</th>
+                                            <th>Max vs 1</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </main>
+
+                <footer>
+                    <p>Powered by Python & Docker</p>
+                </footer>
+            </div>
+        </div>
+
+        <aside class="sidebar" id="leaderboard-sidebar" style="display: none;">
+            <div class="sidebar-header">
+                <h2>Leaderboard</h2>
+            </div>
+            <div class="leaderboard-content">
+                <table id="leaderboard-table">
+                    <thead>
+                        <tr>
+                            <th>Rank</th>
+                            <th>Player</th>
+                            <th>Wins</th>
+                            <th>Diff</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <!-- Leaderboard rows will be inserted here -->
+                    </tbody>
+                </table>
+            </div>
+        </aside>
+    </div>
+
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+
+</html>
