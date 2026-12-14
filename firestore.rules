@@ -1,0 +1,571 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore
+// data structures for the Canasta Tournament web application
+// (Firebase Spark Plan + Firebase Anonymous Authentication):
+//
+// 1. Collection: tournaments
+//    Document ID: {code} (4-8 character tournament join code)
+//    Fields:
+//      - code: string (required, 4-8 chars, must equal {code}, immutable)
+//      - name: string (required, 1-80 chars)
+//      - hostUid: string (required, 1-128 chars, == auth.uid on create, immutable)
+//      - status: string (required, 'lobby' | 'playing' | 'round_review' | 'finished')
+//      - format: int (required, 4 | 6, immutable once out of 'lobby')
+//      - maxRounds: int (required, 1..50)
+//      - stopOnFullInteraction: bool (required)
+//      - currentRound: int (required, 0..50, == 0 on create)
+//      - totalRounds: int (required, 0..50, == 0 on create)
+//      - scoredRoundsPerPlayer: int (required, 0..50, == 0 on create)
+//      - scheduleSummary: map (ScheduleSummary) or null (required, == null on create)
+//      - createdAt: number (required, epoch ms >= 0, immutable)
+//      - updatedAt: number (required, epoch ms >= 0)
+//      - expiresAt: number (optional, epoch ms >= 0; 24h after finish or 96h after
+//        last activity; authorizes bounded expired-tournament cleanup)
+//
+// 2. Subcollection: tournaments/{code}/hostSecrets
+//    Document ID: {docId} (e.g. 'schedule')
+//    Contains future rounds and UNREVEALED Blind Playing Byes.
+//    STRICTLY HOST-ONLY (no player read/list/write access).
+//    Fields (SecretSchedule):
+//      - generatedAt: number (required, epoch ms >= 0)
+//      - rounds: list (required, 1..50 SecretRoundPlan entries)
+//      - summary: map (required, ScheduleSummary)
+//
+// 3. Subcollection: tournaments/{code}/players
+//    Document ID: {playerId} (auth UID for joined players, or host-generated guest ID)
+//    Fields (no PII; display nicknames + anonymous auth UIDs only):
+//      - id: string (required, 1-128 chars, must equal {playerId}, immutable)
+//      - name: string (required, 1-40 chars)
+//      - authUid: string (1-128 chars) or null (required; null when guest/released)
+//      - isGuest: bool (required; if true then authUid must be null)
+//      - requireRound1Bye: bool (optional; host flag requesting a Round 1 sitting bye
+//        for a late-arriving guest; preserved if the seat is later reclaimed)
+//      - joinedAt: number (required, epoch ms >= 0, immutable)
+//
+// 4. Subcollection: tournaments/{code}/rounds
+//    Document ID: {roundId} (e.g. '1', '2', ...)
+//    Fields:
+//      - roundNumber: int (required, 1..50, immutable)
+//      - status: string (required, 'active' | 'finalized')
+//      - tables: list (required, 1..100 TableAssignment maps)
+//      - sittingByePlayerIds: list (required, 0..100 player IDs)
+//      - playingByesRevealed: bool (required; MUST be false while status == 'active')
+//      - revealedPlayingByePlayerIds: list (required, 0..100; MUST be empty while
+//        status == 'active' or playingByesRevealed == false)
+//      - startedAt: number (required, epoch ms >= 0, immutable)
+//      - finalizedAt: number (epoch ms >= 0) or null (required; null while 'active',
+//        non-null when 'finalized')
+//
+// 5. Subcollection: tournaments/{code}/rounds/{roundId}/tableScores
+//    Document ID: {tableId} (e.g. '1', '2', ...)
+//    Fields:
+//      - tableNumber: int (required, 1..100, immutable)
+//      - scores: list of int (required, exact length 2 for 4-player format or 3 for
+//        6-player format; each integer in [-50000, 100000])
+//      - submittedByUid: string (required, 1-128 chars)
+//      - submittedByName: string (required, 1-40 chars)
+//      - submittedByRole: string (required, 'player' | 'host')
+//      - submittedAt: number (required, epoch ms >= 0)
+//      - updatedAt: number (required, epoch ms >= 0)
+//      - overriddenByHost: bool (required)
+//      - dispute: map ({ flaggedByUid, flaggedByName, note, flaggedAt }) or null (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged(field) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == request.auth.uid;
+    }
+
+    function uidNotModified(field) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == resource.data[field];
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Valid JS epoch timestamp in milliseconds (0 .. year 2100)
+    function isValidEpochMs(val) {
+      return val is number && val >= 0 && val <= 4102444800000;
+    }
+
+    function tournamentPath(code) {
+      return /databases/$(database)/documents/tournaments/$(code);
+    }
+
+    function tournamentExists(code) {
+      return exists(tournamentPath(code));
+    }
+
+    function getTournament(code) {
+      return get(tournamentPath(code)).data;
+    }
+
+    function isHost(code) {
+      return isAuthenticated() &&
+        tournamentExists(code) &&
+        getTournament(code).hostUid == request.auth.uid;
+    }
+
+    function isDocExpired(data) {
+      return 'expiresAt' in data &&
+        data.expiresAt is number &&
+        data.expiresAt <= request.time.toMillis();
+    }
+
+    function isTournamentExpired(code) {
+      return tournamentExists(code) &&
+        isDocExpired(getTournament(code));
+    }
+
+    function roundPath(code, roundId) {
+      return /databases/$(database)/documents/tournaments/$(code)/rounds/$(roundId);
+    }
+
+    function roundExists(code, roundId) {
+      return exists(roundPath(code, roundId));
+    }
+
+    function getRound(code, roundId) {
+      return get(roundPath(code, roundId)).data;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidScheduleSummary(summary) {
+      let summaryKeys = [
+        'totalRounds',
+        'scoredRoundsPerPlayer',
+        'tablesPerRound',
+        'sittingByesPerRound',
+        'playingByesTotal',
+        'achievedFullInteraction',
+        'interactionCoveragePct',
+        'repeatedPartnerCount',
+        'maxOpponentRepeats',
+        'minGamesPlayed',
+        'maxGamesPlayed',
+        'warnings',
+        'solveTimeMs'
+      ];
+      return summary == null || (
+        summary is map &&
+        summary.keys().hasOnly(summaryKeys) &&
+        summary.keys().hasAll(summaryKeys) &&
+        summary.totalRounds is int && summary.totalRounds >= 0 && summary.totalRounds <= 50 &&
+        summary.scoredRoundsPerPlayer is int && summary.scoredRoundsPerPlayer >= 0 && summary.scoredRoundsPerPlayer <= 50 &&
+        summary.tablesPerRound is int && summary.tablesPerRound >= 0 && summary.tablesPerRound <= 100 &&
+        summary.sittingByesPerRound is int && summary.sittingByesPerRound >= 0 && summary.sittingByesPerRound <= 100 &&
+        summary.playingByesTotal is int && summary.playingByesTotal >= 0 && summary.playingByesTotal <= 500 &&
+        summary.achievedFullInteraction is bool &&
+        summary.interactionCoveragePct is number && summary.interactionCoveragePct >= 0 && summary.interactionCoveragePct <= 100 &&
+        summary.repeatedPartnerCount is int && summary.repeatedPartnerCount >= 0 && summary.repeatedPartnerCount <= 5000 &&
+        summary.maxOpponentRepeats is int && summary.maxOpponentRepeats >= 0 && summary.maxOpponentRepeats <= 50 &&
+        summary.minGamesPlayed is int && summary.minGamesPlayed >= 0 && summary.minGamesPlayed <= 50 &&
+        summary.maxGamesPlayed is int && summary.maxGamesPlayed >= 0 && summary.maxGamesPlayed <= 50 &&
+        summary.warnings is list && summary.warnings.size() <= 20 &&
+        summary.solveTimeMs is number && summary.solveTimeMs >= 0 && summary.solveTimeMs <= 300000
+      );
+    }
+
+    function isValidTournament(data, code) {
+      let allowedKeys = [
+        'code',
+        'name',
+        'hostUid',
+        'status',
+        'format',
+        'maxRounds',
+        'stopOnFullInteraction',
+        'currentRound',
+        'totalRounds',
+        'scoredRoundsPerPlayer',
+        'scheduleSummary',
+        'createdAt',
+        'updatedAt',
+        'expiresAt'
+      ];
+      let requiredKeys = [
+        'code',
+        'name',
+        'hostUid',
+        'status',
+        'format',
+        'maxRounds',
+        'stopOnFullInteraction',
+        'currentRound',
+        'totalRounds',
+        'scoredRoundsPerPlayer',
+        'scheduleSummary',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        isValidString(data.code, 4, 8) &&
+        data.code == code &&
+        isValidString(data.name, 1, 80) &&
+        isValidString(data.hostUid, 1, 128) &&
+        data.status in ['lobby', 'playing', 'round_review', 'finished'] &&
+        data.format is int && data.format in [4, 6] &&
+        data.maxRounds is int && data.maxRounds >= 1 && data.maxRounds <= 50 &&
+        data.stopOnFullInteraction is bool &&
+        data.currentRound is int && data.currentRound >= 0 && data.currentRound <= 50 &&
+        data.totalRounds is int && data.totalRounds >= 0 && data.totalRounds <= 50 &&
+        data.scoredRoundsPerPlayer is int && data.scoredRoundsPerPlayer >= 0 && data.scoredRoundsPerPlayer <= 50 &&
+        isValidScheduleSummary(data.scheduleSummary) &&
+        isValidEpochMs(data.createdAt) &&
+        isValidEpochMs(data.updatedAt) &&
+        (!('expiresAt' in data) || isValidEpochMs(data.expiresAt));
+    }
+
+    function isValidTournamentTransition(prev, next) {
+      return (
+        (prev.status == 'lobby' && next.status in ['lobby', 'playing']) ||
+        (prev.status == 'playing' && next.status in ['playing', 'round_review', 'finished']) ||
+        (prev.status == 'round_review' && next.status in ['round_review', 'playing', 'finished']) ||
+        (prev.status == 'finished' && next.status == 'finished')
+      ) && (prev.status == 'lobby' || next.format == prev.format);
+    }
+
+    function isValidHostSecret(data) {
+      let allowedKeys = ['generatedAt', 'rounds', 'summary'];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(allowedKeys) &&
+        isValidEpochMs(data.generatedAt) &&
+        data.rounds is list && data.rounds.size() >= 1 && data.rounds.size() <= 50 &&
+        data.summary is map && isValidScheduleSummary(data.summary);
+    }
+
+    function isValidPlayer(data, playerId) {
+      let allowedKeys = ['id', 'name', 'authUid', 'isGuest', 'requireRound1Bye', 'joinedAt'];
+      let requiredKeys = ['id', 'name', 'authUid', 'isGuest', 'joinedAt'];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(requiredKeys) &&
+        isValidString(data.id, 1, 128) &&
+        data.id == playerId &&
+        isValidString(data.name, 1, 40) &&
+        (data.authUid == null || isValidString(data.authUid, 1, 128)) &&
+        data.isGuest is bool &&
+        (!data.isGuest || data.authUid == null) &&
+        (!('requireRound1Bye' in data) || data.requireRound1Bye is bool) &&
+        isValidEpochMs(data.joinedAt);
+    }
+
+    function isValidRound(data) {
+      let allowedKeys = [
+        'roundNumber',
+        'status',
+        'tables',
+        'sittingByePlayerIds',
+        'playingByesRevealed',
+        'revealedPlayingByePlayerIds',
+        'startedAt',
+        'finalizedAt'
+      ];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(allowedKeys) &&
+        data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 50 &&
+        data.status in ['active', 'finalized'] &&
+        data.tables is list && data.tables.size() >= 1 && data.tables.size() <= 100 &&
+        data.sittingByePlayerIds is list && data.sittingByePlayerIds.size() <= 100 &&
+        data.playingByesRevealed is bool &&
+        data.revealedPlayingByePlayerIds is list && data.revealedPlayingByePlayerIds.size() <= 100 &&
+        isValidEpochMs(data.startedAt) &&
+        (data.finalizedAt == null || isValidEpochMs(data.finalizedAt)) &&
+        // Defense-in-depth: Blind Playing Byes MUST NEVER be revealed while a round is active
+        (data.status != 'active' || (
+          data.playingByesRevealed == false &&
+          data.revealedPlayingByePlayerIds.size() == 0 &&
+          data.finalizedAt == null
+        )) &&
+        // Never populate revealedPlayingByePlayerIds unless playingByesRevealed is true
+        (data.playingByesRevealed == true || data.revealedPlayingByePlayerIds.size() == 0) &&
+        // Finalized rounds must carry a finalizedAt timestamp
+        (data.status != 'finalized' || data.finalizedAt != null);
+    }
+
+    function isValidCanastaScore(val) {
+      return val is int && val >= -50000 && val <= 100000;
+    }
+
+    function isValidScoresList(scores, expectedLen) {
+      return scores is list &&
+        scores.size() == expectedLen &&
+        isValidCanastaScore(scores[0]) &&
+        isValidCanastaScore(scores[1]) &&
+        (expectedLen == 2 || isValidCanastaScore(scores[2]));
+    }
+
+    function isValidDispute(dispute) {
+      let disputeKeys = ['flaggedByUid', 'flaggedByName', 'note', 'flaggedAt'];
+      return dispute == null || (
+        dispute is map &&
+        dispute.keys().hasOnly(disputeKeys) &&
+        dispute.keys().hasAll(disputeKeys) &&
+        isValidString(dispute.flaggedByUid, 1, 128) &&
+        isValidString(dispute.flaggedByName, 1, 40) &&
+        isValidString(dispute.note, 0, 200) &&
+        isValidEpochMs(dispute.flaggedAt)
+      );
+    }
+
+    function isValidTableScore(data, expectedTeams) {
+      let allowedKeys = [
+        'tableNumber',
+        'scores',
+        'submittedByUid',
+        'submittedByName',
+        'submittedByRole',
+        'submittedAt',
+        'updatedAt',
+        'overriddenByHost',
+        'dispute'
+      ];
+      return hasOnlyAllowedFields(allowedKeys) &&
+        hasRequiredFields(allowedKeys) &&
+        data.tableNumber is int && data.tableNumber >= 1 && data.tableNumber <= 100 &&
+        isValidScoresList(data.scores, expectedTeams) &&
+        isValidString(data.submittedByUid, 1, 128) &&
+        isValidString(data.submittedByName, 1, 40) &&
+        data.submittedByRole in ['player', 'host'] &&
+        isValidEpochMs(data.submittedAt) &&
+        isValidEpochMs(data.updatedAt) &&
+        data.overriddenByHost is bool &&
+        isValidDispute(data.dispute);
+    }
+
+    // ===============================================================
+    // Subcollection Authorization Helpers
+    // ===============================================================
+
+    function canCreatePlayer(code, playerId) {
+      let tournament = getAfter(tournamentPath(code)).data;
+      let data = request.resource.data;
+      return tournament.status == 'lobby' &&
+        isValidPlayer(data, playerId) && (
+          tournament.hostUid == request.auth.uid ||
+          (
+            isOwner(playerId) &&
+            data.authUid == request.auth.uid &&
+            data.isGuest == false &&
+            (!('requireRound1Bye' in data) || data.requireRound1Bye == false)
+          )
+        );
+    }
+
+    function canUpdatePlayer(code, playerId) {
+      let tournament = getTournament(code);
+      let data = request.resource.data;
+      return isValidPlayer(data, playerId) &&
+        areImmutableFieldsUnchanged(['id', 'joinedAt']) && (
+          // Host can rename players or release seats (e.g. authUid = null)
+          tournament.hostUid == request.auth.uid ||
+          // Bound player can rename themselves while in lobby
+          (
+            resource.data.authUid == request.auth.uid &&
+            tournament.status == 'lobby' &&
+            data.diff(resource.data).affectedKeys().hasOnly(['name'])
+          ) ||
+          // Authenticated user can reclaim an unbound seat during lobby/play/review
+          (
+            resource.data.authUid == null &&
+            tournament.status in ['lobby', 'playing', 'round_review'] &&
+            data.diff(resource.data).affectedKeys().hasOnly(['authUid', 'isGuest']) &&
+            data.authUid == request.auth.uid &&
+            data.isGuest == false
+          )
+        );
+    }
+
+    function canDeletePlayer(code) {
+      let tournament = getTournament(code);
+      return tournament.hostUid == request.auth.uid ||
+        (tournament.status == 'lobby' && resource.data.authUid == request.auth.uid) ||
+        isDocExpired(tournament);
+    }
+
+    function canCreateTableScore(code, roundId) {
+      let tournament = getTournament(code);
+      let expectedTeams = tournament.format == 4 ? 2 : 3;
+      let data = request.resource.data;
+      return isValidTableScore(data, expectedTeams) && (
+        // Host can enter scores for any existing round
+        tournament.hostUid == request.auth.uid ||
+        // Non-host player can submit first score only during active round
+        (
+          tournament.status == 'playing' &&
+          getRound(code, roundId).status == 'active' &&
+          data.submittedByUid == request.auth.uid &&
+          data.submittedByRole == 'player' &&
+          data.overriddenByHost == false &&
+          data.dispute == null
+        )
+      );
+    }
+
+    function canUpdateTableScore(code, roundId) {
+      let tournament = getTournament(code);
+      let expectedTeams = tournament.format == 4 ? 2 : 3;
+      let data = request.resource.data;
+      return isValidTableScore(data, expectedTeams) &&
+        areImmutableFieldsUnchanged(['tableNumber']) && (
+          // Host can override scores or resolve/clear disputes at any time
+          tournament.hostUid == request.auth.uid ||
+          // Non-host player can ONLY flag a new discrepancy during an active round
+          (
+            getRound(code, roundId).status == 'active' &&
+            resource.data.dispute == null &&
+            data.diff(resource.data).affectedKeys().hasOnly(['dispute', 'updatedAt']) &&
+            data.dispute != null &&
+            data.dispute.flaggedByUid == request.auth.uid
+          )
+        );
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /tournaments/{code} {
+      // Allow direct lookup by room code for authenticated users; allow bounded list
+      // ONLY for already-expired tournaments (active/unexpired room codes remain unscrapable)
+      allow get: if isAuthenticated();
+      allow list: if isAuthenticated() &&
+        'expiresAt' in resource.data &&
+        resource.data.expiresAt is number &&
+        resource.data.expiresAt <= request.time.toMillis() &&
+        request.query.limit != null &&
+        request.query.limit <= 10;
+
+      allow create: if isAuthenticated() &&
+        isValidTournament(request.resource.data, code) &&
+        uidUnchanged('hostUid') &&
+        request.resource.data.hostUid == request.auth.uid &&
+        request.resource.data.status == 'lobby' &&
+        request.resource.data.currentRound == 0 &&
+        request.resource.data.totalRounds == 0 &&
+        request.resource.data.scoredRoundsPerPlayer == 0 &&
+        request.resource.data.scheduleSummary == null;
+
+      allow update: if isAuthenticated() &&
+        resource.data.hostUid == request.auth.uid &&
+        isValidTournament(request.resource.data, code) &&
+        uidNotModified('hostUid') &&
+        areImmutableFieldsUnchanged(['hostUid', 'code', 'createdAt']) &&
+        isValidTournamentTransition(resource.data, request.resource.data);
+
+      allow delete: if isAuthenticated() && (
+        resource.data.hostUid == request.auth.uid ||
+        isDocExpired(resource.data)
+      );
+
+      // -------------------------------------------------------------
+      // Host Secrets: Future rounds & UNREVEALED Blind Playing Byes
+      // Strictly inaccessible to players for read/create/update;
+      // expired 'schedule' doc may be deleted during cleanup without read access.
+      // -------------------------------------------------------------
+      match /hostSecrets/{docId} {
+        allow read: if isHost(code);
+        allow create: if isHost(code) &&
+          docId.size() >= 1 && docId.size() <= 64 &&
+          isValidHostSecret(request.resource.data);
+        allow update: if isHost(code) &&
+          isValidHostSecret(request.resource.data);
+        allow delete: if isHost(code) ||
+          (isAuthenticated() && isTournamentExpired(code) && docId == 'schedule');
+      }
+
+      // -------------------------------------------------------------
+      // Players Roster
+      // -------------------------------------------------------------
+      match /players/{playerId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() &&
+          existsAfter(tournamentPath(code)) &&
+          canCreatePlayer(code, playerId);
+        allow update: if isAuthenticated() &&
+          tournamentExists(code) &&
+          canUpdatePlayer(code, playerId);
+        allow delete: if isAuthenticated() &&
+          tournamentExists(code) &&
+          canDeletePlayer(code);
+      }
+
+      // -------------------------------------------------------------
+      // Public Rounds
+      // -------------------------------------------------------------
+      match /rounds/{roundId} {
+        allow read: if isAuthenticated();
+        allow create: if isHost(code) &&
+          isValidRound(request.resource.data);
+        allow update: if isHost(code) &&
+          isValidRound(request.resource.data) &&
+          areImmutableFieldsUnchanged(['roundNumber', 'startedAt']) &&
+          (resource.data.status == 'active' || request.resource.data.status == 'finalized');
+        allow delete: if isHost(code) ||
+          (isAuthenticated() && isTournamentExpired(code));
+
+        // -----------------------------------------------------------
+        // Table Scores
+        // -----------------------------------------------------------
+        match /tableScores/{tableId} {
+          allow read: if isAuthenticated();
+          allow create: if isAuthenticated() &&
+            tournamentExists(code) &&
+            roundExists(code, roundId) &&
+            canCreateTableScore(code, roundId);
+          allow update: if isAuthenticated() &&
+            tournamentExists(code) &&
+            roundExists(code, roundId) &&
+            canUpdateTableScore(code, roundId);
+          allow delete: if isHost(code) ||
+            (isAuthenticated() && isTournamentExpired(code));
+        }
+      }
+    }
+
+    // ===============================================================
+    // Default Deny Rule
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
